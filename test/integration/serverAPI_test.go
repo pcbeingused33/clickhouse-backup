@@ -518,17 +518,45 @@ XML
 }
 
 func testAPIRestart(r *require.Assertions, env *TestEnvironment) {
+	var successActionsBefore uint64
+	r.NoError(env.ch.SelectSingleRowNoCtx(&successActionsBefore, "SELECT count() FROM system.backup_actions WHERE status=? SETTINGS empty_result_for_aggregation_by_empty_set=0", status.SuccessStatus))
+	r.Greater(successActionsBefore, uint64(0))
+
+	var canceledWatchBefore uint64
+	r.NoError(env.ch.SelectSingleRowNoCtx(&canceledWatchBefore, "SELECT count() FROM system.backup_actions WHERE command='watch' AND status=? SETTINGS empty_result_for_aggregation_by_empty_set=0", status.CancelStatus))
+
+	// Start an in-progress watch so POST /restart has a running command to cancel.
+	watchOut, err := env.DockerExecOut("clickhouse-backup", "bash", "-ce", "curl -sfL 'http://localhost:7171/backup/watch'")
+	r.NoError(err, "%s\nunexpected GET /backup/watch error: %v", watchOut, err)
+
+	var inProgressBefore uint64
+	r.NoError(env.ch.SelectSingleRowNoCtx(&inProgressBefore, "SELECT count() FROM system.backup_actions WHERE command='watch' AND status=? SETTINGS empty_result_for_aggregation_by_empty_set=0", status.InProgressStatus))
+	r.Equal(uint64(1), inProgressBefore)
+
 	out, err := env.DockerExecOut("clickhouse-backup", "bash", "-ce", "curl -sfL -XPOST 'http://localhost:7171/restart'")
 	log.Debug().Msg(out)
 	r.NoError(err, "%s\nunexpected POST /restart error %v", out, err)
 	r.Contains(out, "acknowledged")
 
-	//some actions need time for restart
+	// some actions need time for restart
 	time.Sleep(6 * time.Second)
+	waitForAPIServerReady(r, env, 30*time.Second)
 
 	var inProgressActions uint64
-	r.NoError(env.ch.SelectSingleRowNoCtx(&inProgressActions, "SELECT count() FROM system.backup_actions WHERE status!=?", status.CancelStatus))
+	r.NoError(env.ch.SelectSingleRowNoCtx(&inProgressActions, "SELECT count() FROM system.backup_actions WHERE status=? SETTINGS empty_result_for_aggregation_by_empty_set=0", status.InProgressStatus))
 	r.Equal(uint64(0), inProgressActions)
+
+	var canceledWatchAfter uint64
+	r.NoError(env.ch.SelectSingleRowNoCtx(&canceledWatchAfter, "SELECT count() FROM system.backup_actions WHERE command='watch' AND status=? SETTINGS empty_result_for_aggregation_by_empty_set=0", status.CancelStatus))
+	r.Equal(canceledWatchBefore+1, canceledWatchAfter)
+
+	var restartCanceledActions uint64
+	r.NoError(env.ch.SelectSingleRowNoCtx(&restartCanceledActions, "SELECT count() FROM system.backup_actions WHERE status=? AND error='canceled via API /restart' SETTINGS empty_result_for_aggregation_by_empty_set=0", status.CancelStatus))
+	r.Equal(uint64(1), restartCanceledActions)
+
+	var successActionsAfter uint64
+	r.NoError(env.ch.SelectSingleRowNoCtx(&successActionsAfter, "SELECT count() FROM system.backup_actions WHERE status=? SETTINGS empty_result_for_aggregation_by_empty_set=0", status.SuccessStatus))
+	r.Equal(successActionsBefore, successActionsAfter)
 }
 
 func testAPIBackupStatus(t *testing.T, r *require.Assertions, env *TestEnvironment) {

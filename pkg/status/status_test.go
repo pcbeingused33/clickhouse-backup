@@ -1,11 +1,11 @@
 package status
 
 import (
+	"context"
+	stderrors "errors"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	stderrors "errors"
 
 	"github.com/Altinity/clickhouse-backup/v2/pkg/common"
 
@@ -88,6 +88,7 @@ func TestCancelAllWaitsForAllGoroutines(t *testing.T) {
 func TestCancelAllPreservesFinishedRows(t *testing.T) {
 	r := require.New(t)
 	s := &AsyncStatus{}
+	r.Empty(s.CancelAll("empty restart"))
 
 	successId, _ := s.Start("upload done_backup")
 	s.Stop(successId, nil)
@@ -160,6 +161,37 @@ func TestCancelOfFinishedCommandReturnsError(t *testing.T) {
 
 	_, err := s.Cancel("upload done_backup", stderrors.New("test"))
 	r.Error(err, "Cancel of a finished command must return an error, not block")
+}
+
+// TestCancelPreservesNonInProgressRow verifies that Cancel refuses to overwrite
+// a row whose status is already terminal even if its context has not been cleared.
+func TestCancelPreservesNonInProgressRow(t *testing.T) {
+	r := require.New(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	finish := "2026-01-01 00:00:00"
+	s := &AsyncStatus{
+		commands: []*ActionRow{{
+			ActionRowStatus: ActionRowStatus{
+				Command: "upload done_backup",
+				Status:  SuccessStatus,
+				Finish:  finish,
+			},
+			Ctx:    ctx,
+			Cancel: cancel,
+		}},
+	}
+
+	cmd, err := s.Cancel("upload done_backup", stderrors.New("canceled by user"))
+	r.Error(err)
+	r.Empty(cmd)
+	r.NoError(ctx.Err(), "Cancel must not cancel context of a non-in-progress row")
+	rows := s.GetStatus(false, "", 0)
+	r.Len(rows, 1)
+	r.Equal(SuccessStatus, rows[0].Status)
+	r.Empty(rows[0].Error)
+	r.Equal(finish, rows[0].Finish)
 }
 
 // TestSetCancelWaitTimeout sanity-checks the setter.
